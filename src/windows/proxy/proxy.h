@@ -11,8 +11,50 @@
 
 extern void load_functions(void *dll);
 
+static inline BOOL build_dir_dll_path(WCHAR *out, UINT dir_len,
+                                      char_t *module_name) {
+    if (dir_len == 0 || dir_len >= MAX_PATH)
+        return FALSE;
+    if (out[dir_len - 1] != L'\\')
+        lstrcatW(out, L"\\");
+    lstrcatW(out, module_name);
+    lstrcatW(out, L".dll");
+    return TRUE;
+}
+
+static inline BOOL matches_expected_system_dll(LPCWSTR loaded_path,
+                                               LPCWSTR expected_sys_path,
+                                               char_t *module_name,
+                                               size_t module_name_len) {
+    if (lstrcmpiW(loaded_path, expected_sys_path) == 0)
+        return TRUE;
+
+#ifndef _WIN64
+    // Under WoW64 (32-bit process on 64-bit Windows), the loader may report
+    // the resolved path under SysWOW64 rather than System32.
+    WCHAR *wow64_path =
+        (WCHAR *)malloc((MAX_PATH + module_name_len + 32) * sizeof(WCHAR));
+    if (wow64_path) {
+        wow64_path[0] = L'\0';
+        UINT wow64_len = GetSystemWow64DirectoryW(wow64_path, MAX_PATH);
+        BOOL match = build_dir_dll_path(wow64_path, wow64_len, module_name) &&
+                     lstrcmpiW(loaded_path, wow64_path) == 0;
+        free(wow64_path);
+        if (match)
+            return TRUE;
+    }
+#else
+    (void)module_name;
+    (void)module_name_len;
+#endif
+
+    return FALSE;
+}
+
 static inline void *check_proxy_handle(void *handle, HMODULE self,
-                                       LPCWSTR expected_path) {
+                                       LPCWSTR expected_sys_path,
+                                       char_t *module_name,
+                                       size_t module_name_len) {
     if (handle == NULL)
         return NULL;
 
@@ -23,7 +65,9 @@ static inline void *check_proxy_handle(void *handle, HMODULE self,
         GetModuleFileNameW((HMODULE)handle, loaded_path, MAX_PATH);
         LOG("  -> handle=%p (self=%p) path=%s", handle, (void *)self,
             loaded_path);
-        if (expected_path != NULL && lstrcmpiW(loaded_path, expected_path) != 0)
+        if (expected_sys_path != NULL &&
+            !matches_expected_system_dll(loaded_path, expected_sys_path,
+                                         module_name, module_name_len))
             redirected = TRUE;
         free(loaded_path);
     }
@@ -48,6 +92,7 @@ static inline void load_proxy(char_t *module_name) {
                        (LPCWSTR)(void *)&load_proxy, &self);
 
     size_t module_name_len = strlen(module_name);
+    size_t path_buf_bytes = (MAX_PATH + module_name_len + 32) * sizeof(WCHAR);
 
     char_t *alt_name = (char_t *)malloc(
         (module_name_len + STR_LEN(ALT_POSTFIX)) * sizeof(char_t));
@@ -58,32 +103,27 @@ static inline void load_proxy(char_t *module_name) {
 
     LOG("Looking for original DLL from %s", alt_full_path);
 
-    void *handle =
-        check_proxy_handle(dlopen(alt_full_path, RTLD_LAZY), self, NULL);
+    void *handle = check_proxy_handle(dlopen(alt_full_path, RTLD_LAZY), self,
+                                      NULL, module_name, module_name_len);
     free(alt_full_path);
 
-    WCHAR *sys_full_path = (WCHAR *)malloc((MAX_PATH + 32) * sizeof(WCHAR));
+    WCHAR *sys_full_path = (WCHAR *)malloc(path_buf_bytes);
     if (sys_full_path) {
         sys_full_path[0] = L'\0';
         UINT sys_len = GetSystemDirectoryW(sys_full_path, MAX_PATH);
-        if (sys_len > 0 && sys_len < MAX_PATH) {
-            if (sys_full_path[sys_len - 1] != L'\\')
-                lstrcatW(sys_full_path, L"\\");
-            lstrcatW(sys_full_path, module_name);
-            lstrcatW(sys_full_path, L".dll");
-        } else {
+        if (!build_dir_dll_path(sys_full_path, sys_len, module_name))
             sys_full_path[0] = L'\0';
-        }
     }
 
     if (handle == NULL && sys_full_path && sys_full_path[0] != L'\0') {
         LOG("Looking for original DLL from %s", sys_full_path);
         handle = check_proxy_handle(dlopen(sys_full_path, RTLD_LAZY), self,
-                                    sys_full_path);
+                                    sys_full_path, module_name,
+                                    module_name_len);
     }
 
     if (handle == NULL && sys_full_path && sys_full_path[0] != L'\0') {
-        WCHAR *tmp_path = (WCHAR *)malloc((MAX_PATH + 64) * sizeof(WCHAR));
+        WCHAR *tmp_path = (WCHAR *)malloc(path_buf_bytes);
         if (tmp_path) {
             tmp_path[0] = L'\0';
             DWORD tmp_len = GetTempPathW(MAX_PATH, tmp_path);
@@ -100,7 +140,8 @@ static inline void load_proxy(char_t *module_name) {
                     copied ? 0UL : (unsigned long)GetLastError());
 
                 LOG("Looking for original DLL from %s", tmp_path);
-                handle = check_proxy_handle(LoadLibraryW(tmp_path), self, NULL);
+                handle = check_proxy_handle(LoadLibraryW(tmp_path), self, NULL,
+                                            module_name, module_name_len);
             }
             free(tmp_path);
         }
