@@ -192,32 +192,31 @@ void redirect_output_log(DoorstopPaths const *paths) {
     LOG("CMD line: %s", new_cmdline_args);
 }
 
-static bool_t try_iat_hook_dll(HMODULE mod, const char *dll_name,
-                               const char *fn_name, void *orig_fn,
-                               void *detour) {
-    if (iat_hook(mod, dll_name, orig_fn, detour)) {
-        LOG("Hooked %S from %S (orig ptr) in %p", fn_name, dll_name, mod);
-        return TRUE;
-    }
-    HMODULE hmod = GetModuleHandleA(dll_name);
-    if (hmod) {
-        void *alt_fn = (void *)GetProcAddress(hmod, fn_name);
-        if (alt_fn && alt_fn != orig_fn &&
-            iat_hook(mod, dll_name, alt_fn, detour)) {
-            LOG("Hooked %S from %S (alt ptr) in %p", fn_name, dll_name, mod);
-            return TRUE;
+static bool_t try_iat_hook_any_dll(HMODULE mod, const char *fn_name,
+                                   const char *alt_dll, void *orig_fn,
+                                   void *detour) {
+    if (alt_dll) {
+        HMODULE hmod = GetModuleHandleA(alt_dll);
+        if (hmod) {
+            void *alt_fn = (void *)GetProcAddress(hmod, fn_name);
+            if (alt_fn && alt_fn != orig_fn &&
+                iat_hook(mod, NULL, alt_fn, detour))
+                return TRUE;
         }
+        return FALSE;
     }
-    return FALSE;
+    return iat_hook(mod, NULL, orig_fn, detour);
 }
 
 static bool_t hook_sys_fn(HMODULE mod, const char *fn_name, void *orig_fn,
                           void *detour) {
-    if (try_iat_hook_dll(mod, "kernel32.dll", fn_name, orig_fn, detour))
+    if (iat_hook_by_name(mod, fn_name, detour))
         return TRUE;
-    if (try_iat_hook_dll(mod, "KxBase.dll", fn_name, orig_fn, detour))
+    if (try_iat_hook_any_dll(mod, fn_name, NULL, orig_fn, detour))
         return TRUE;
-    if (try_iat_hook_dll(mod, "k32wrp.dll", fn_name, orig_fn, detour))
+    if (try_iat_hook_any_dll(mod, fn_name, "KxBase.dll", orig_fn, detour))
+        return TRUE;
+    if (try_iat_hook_any_dll(mod, fn_name, "k32wrp.dll", orig_fn, detour))
         return TRUE;
     LOG("FAILED to hook %S in %p", fn_name, mod);
     return FALSE;
@@ -242,11 +241,15 @@ void inject(DoorstopPaths const *paths) {
     }
 
     LOG("Installing IAT hooks");
-    bool_t ok = TRUE;
 
-#define HOOK_SYS(mod, from, to) ok &= hook_sys_fn(mod, #from, (void *)&from, (void *)&to)
+#define HOOK_SYS(mod, from, to)                                                \
+    hook_sys_fn(mod, #from, (void *)&from, (void *)&to)
 
-    HOOK_SYS(target_module, GetProcAddress, get_proc_address_detour);
+    bool_t ok = HOOK_SYS(target_module, GetProcAddress, get_proc_address_detour);
+    if (!ok) {
+        dump_iat_dlls(target_module);
+    }
+
     HOOK_SYS(target_module, CloseHandle, close_handle_hook);
     if (config.boot_config_override) {
         if (file_exists(config.boot_config_override)) {
