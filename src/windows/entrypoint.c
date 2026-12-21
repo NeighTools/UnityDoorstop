@@ -192,6 +192,18 @@ void redirect_output_log(DoorstopPaths const *paths) {
     LOG("CMD line: %s", new_cmdline_args);
 }
 
+static bool_t hook_sys_fn(HMODULE mod, const char *fn_name, void *orig_fn,
+                          void *detour) {
+    if (iat_hook_by_name(mod, fn_name, detour))
+        return TRUE;
+    if (iat_hook(mod, "kernel32.dll", orig_fn, detour))
+        return TRUE;
+    if (iat_hook(mod, NULL, orig_fn, detour))
+        return TRUE;
+    LOG("FAILED to hook %S in %p", fn_name, mod);
+    return FALSE;
+}
+
 void inject(DoorstopPaths const *paths) {
 
     if (!config.enabled) {
@@ -213,7 +225,8 @@ void inject(DoorstopPaths const *paths) {
     LOG("Installing IAT hooks");
     bool_t ok = TRUE;
 
-#define HOOK_SYS(mod, from, to) ok &= iat_hook(mod, "kernel32.dll", &from, &to)
+#define HOOK_SYS(mod, from, to)                                                \
+    ok &= hook_sys_fn(mod, #from, (void *)&from, (void *)&to)
 
     HOOK_SYS(target_module, GetProcAddress, get_proc_address_detour);
     HOOK_SYS(target_module, CloseHandle, close_handle_hook);
