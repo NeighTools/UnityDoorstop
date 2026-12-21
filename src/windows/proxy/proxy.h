@@ -15,10 +15,14 @@ static inline void *check_proxy_handle(void *handle, HMODULE self) {
     if (handle == NULL)
         return NULL;
 
-    WCHAR loaded_path[MAX_PATH];
-    loaded_path[0] = L'\0';
-    GetModuleFileNameW((HMODULE)handle, loaded_path, MAX_PATH);
-    LOG("  -> handle=%p (self=%p) path=%s", handle, (void *)self, loaded_path);
+    WCHAR *loaded_path = (WCHAR *)malloc(MAX_PATH * sizeof(WCHAR));
+    if (loaded_path) {
+        loaded_path[0] = L'\0';
+        GetModuleFileNameW((HMODULE)handle, loaded_path, MAX_PATH);
+        LOG("  -> handle=%p (self=%p) path=%s", handle, (void *)self,
+            loaded_path);
+        free(loaded_path);
+    }
 
     if (self != NULL && (HMODULE)handle == self) {
         LOG("  -> Loader returned Doorstop itself! Ignoring.");
@@ -48,40 +52,51 @@ static inline void load_proxy(char_t *module_name) {
     void *handle = check_proxy_handle(dlopen(alt_full_path, RTLD_LAZY), self);
     free(alt_full_path);
 
-    WCHAR sys_full_path[MAX_PATH];
-    sys_full_path[0] = L'\0';
-    UINT sys_len = GetSystemDirectoryW(sys_full_path, MAX_PATH);
-    if (sys_len > 0 && sys_len < MAX_PATH) {
-        if (sys_full_path[sys_len - 1] != L'\\')
-            lstrcatW(sys_full_path, L"\\");
-        lstrcatW(sys_full_path, module_name);
-        lstrcatW(sys_full_path, L".dll");
+    WCHAR *sys_full_path = (WCHAR *)malloc((MAX_PATH + 32) * sizeof(WCHAR));
+    if (sys_full_path) {
+        sys_full_path[0] = L'\0';
+        UINT sys_len = GetSystemDirectoryW(sys_full_path, MAX_PATH);
+        if (sys_len > 0 && sys_len < MAX_PATH) {
+            if (sys_full_path[sys_len - 1] != L'\\')
+                lstrcatW(sys_full_path, L"\\");
+            lstrcatW(sys_full_path, module_name);
+            lstrcatW(sys_full_path, L".dll");
+        } else {
+            sys_full_path[0] = L'\0';
+        }
     }
 
-    if (handle == NULL) {
+    if (handle == NULL && sys_full_path && sys_full_path[0] != L'\0') {
         LOG("Looking for original DLL from %s", sys_full_path);
         handle = check_proxy_handle(dlopen(sys_full_path, RTLD_LAZY), self);
     }
 
-    if (handle == NULL && sys_full_path[0] != L'\0') {
-        WCHAR tmp_path[MAX_PATH];
-        tmp_path[0] = L'\0';
-        DWORD tmp_len = GetTempPathW(MAX_PATH, tmp_path);
-        if (tmp_len > 0 && tmp_len < MAX_PATH) {
-            if (tmp_path[tmp_len - 1] != L'\\')
-                lstrcatW(tmp_path, L"\\");
-            lstrcatW(tmp_path, L"doorstop_real_");
-            lstrcatW(tmp_path, module_name);
-            lstrcatW(tmp_path, L".dll");
+    if (handle == NULL && sys_full_path && sys_full_path[0] != L'\0') {
+        WCHAR *tmp_path = (WCHAR *)malloc((MAX_PATH + 64) * sizeof(WCHAR));
+        if (tmp_path) {
+            tmp_path[0] = L'\0';
+            DWORD tmp_len = GetTempPathW(MAX_PATH, tmp_path);
+            if (tmp_len > 0 && tmp_len < MAX_PATH) {
+                if (tmp_path[tmp_len - 1] != L'\\')
+                    lstrcatW(tmp_path, L"\\");
+                lstrcatW(tmp_path, L"doorstop_real_");
+                lstrcatW(tmp_path, module_name);
+                lstrcatW(tmp_path, L".dll");
 
-            BOOL copied = CopyFileW(sys_full_path, tmp_path, FALSE);
-            LOG("CopyFileW(%s -> %s) = %d (err=%lu)", sys_full_path, tmp_path,
-                copied, copied ? 0UL : (unsigned long)GetLastError());
+                BOOL copied = CopyFileW(sys_full_path, tmp_path, FALSE);
+                LOG("CopyFileW(%s -> %s) = %d (err=%lu)", sys_full_path,
+                    tmp_path, copied,
+                    copied ? 0UL : (unsigned long)GetLastError());
 
-            LOG("Looking for original DLL from %s", tmp_path);
-            handle = check_proxy_handle(LoadLibraryW(tmp_path), self);
+                LOG("Looking for original DLL from %s", tmp_path);
+                handle = check_proxy_handle(LoadLibraryW(tmp_path), self);
+            }
+            free(tmp_path);
         }
     }
+
+    if (sys_full_path)
+        free(sys_full_path);
 
     ASSERT_F(handle != NULL, "Unable to load original %s.dll!", module_name);
 
