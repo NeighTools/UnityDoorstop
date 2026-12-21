@@ -11,21 +11,30 @@
 
 extern void load_functions(void *dll);
 
-static inline void *check_proxy_handle(void *handle, HMODULE self) {
+static inline void *check_proxy_handle(void *handle, HMODULE self,
+                                       LPCWSTR expected_path) {
     if (handle == NULL)
         return NULL;
 
+    BOOL redirected = FALSE;
     WCHAR *loaded_path = (WCHAR *)malloc(MAX_PATH * sizeof(WCHAR));
     if (loaded_path) {
         loaded_path[0] = L'\0';
         GetModuleFileNameW((HMODULE)handle, loaded_path, MAX_PATH);
         LOG("  -> handle=%p (self=%p) path=%s", handle, (void *)self,
             loaded_path);
+        if (expected_path != NULL && lstrcmpiW(loaded_path, expected_path) != 0)
+            redirected = TRUE;
         free(loaded_path);
     }
 
     if (self != NULL && (HMODULE)handle == self) {
         LOG("  -> Loader returned Doorstop itself! Ignoring.");
+        return NULL;
+    }
+
+    if (redirected) {
+        LOG("  -> Loader redirected DLL away from expected path! Ignoring.");
         return NULL;
     }
 
@@ -49,7 +58,8 @@ static inline void load_proxy(char_t *module_name) {
 
     LOG("Looking for original DLL from %s", alt_full_path);
 
-    void *handle = check_proxy_handle(dlopen(alt_full_path, RTLD_LAZY), self);
+    void *handle =
+        check_proxy_handle(dlopen(alt_full_path, RTLD_LAZY), self, NULL);
     free(alt_full_path);
 
     WCHAR *sys_full_path = (WCHAR *)malloc((MAX_PATH + 32) * sizeof(WCHAR));
@@ -68,7 +78,8 @@ static inline void load_proxy(char_t *module_name) {
 
     if (handle == NULL && sys_full_path && sys_full_path[0] != L'\0') {
         LOG("Looking for original DLL from %s", sys_full_path);
-        handle = check_proxy_handle(dlopen(sys_full_path, RTLD_LAZY), self);
+        handle = check_proxy_handle(dlopen(sys_full_path, RTLD_LAZY), self,
+                                    sys_full_path);
     }
 
     if (handle == NULL && sys_full_path && sys_full_path[0] != L'\0') {
@@ -89,7 +100,7 @@ static inline void load_proxy(char_t *module_name) {
                     copied ? 0UL : (unsigned long)GetLastError());
 
                 LOG("Looking for original DLL from %s", tmp_path);
-                handle = check_proxy_handle(LoadLibraryW(tmp_path), self);
+                handle = check_proxy_handle(LoadLibraryW(tmp_path), self, NULL);
             }
             free(tmp_path);
         }
