@@ -11,7 +11,29 @@
 
 extern void load_functions(void *dll);
 
+static inline void *check_proxy_handle(void *handle, HMODULE self) {
+    if (handle == NULL)
+        return NULL;
+
+    WCHAR loaded_path[MAX_PATH];
+    loaded_path[0] = L'\0';
+    GetModuleFileNameW((HMODULE)handle, loaded_path, MAX_PATH);
+    LOG("  -> handle=%p (self=%p) path=%s", handle, (void *)self, loaded_path);
+
+    if (self != NULL && (HMODULE)handle == self) {
+        LOG("  -> Loader returned Doorstop itself! Ignoring.");
+        return NULL;
+    }
+
+    return handle;
+}
+
 static inline void load_proxy(char_t *module_name) {
+    HMODULE self = NULL;
+    GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                           GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                       (LPCWSTR)(void *)&load_proxy, &self);
+
     size_t module_name_len = strlen(module_name);
 
     char_t *alt_name = (char_t *)malloc(
@@ -23,23 +45,42 @@ static inline void load_proxy(char_t *module_name) {
 
     LOG("Looking for original DLL from %s", alt_full_path);
 
-    void *handle = dlopen(alt_full_path, RTLD_LAZY);
+    void *handle = check_proxy_handle(dlopen(alt_full_path, RTLD_LAZY), self);
     free(alt_full_path);
 
+    WCHAR sys_full_path[MAX_PATH];
+    sys_full_path[0] = L'\0';
+    UINT sys_len = GetSystemDirectoryW(sys_full_path, MAX_PATH);
+    if (sys_len > 0 && sys_len < MAX_PATH) {
+        if (sys_full_path[sys_len - 1] != L'\\')
+            lstrcatW(sys_full_path, L"\\");
+        lstrcatW(sys_full_path, module_name);
+        lstrcatW(sys_full_path, L".dll");
+    }
+
     if (handle == NULL) {
-        UINT sys_len = GetSystemDirectory(NULL, 0);
-        char_t *sys_full_path = (char_t *)malloc(
-            (sys_len + module_name_len + STR_LEN(DLL_POSTFIX)) *
-            sizeof(char_t));
-        GetSystemDirectory(sys_full_path, sys_len);
-        sys_full_path[sys_len - 1] = TEXT('\\');
-        strcpy(strcpy(sys_full_path + sys_len, module_name) + module_name_len,
-               DLL_POSTFIX);
-
         LOG("Looking for original DLL from %s", sys_full_path);
+        handle = check_proxy_handle(dlopen(sys_full_path, RTLD_LAZY), self);
+    }
 
-        handle = dlopen(sys_full_path, RTLD_LAZY);
-        free(sys_full_path);
+    if (handle == NULL && sys_full_path[0] != L'\0') {
+        WCHAR tmp_path[MAX_PATH];
+        tmp_path[0] = L'\0';
+        DWORD tmp_len = GetTempPathW(MAX_PATH, tmp_path);
+        if (tmp_len > 0 && tmp_len < MAX_PATH) {
+            if (tmp_path[tmp_len - 1] != L'\\')
+                lstrcatW(tmp_path, L"\\");
+            lstrcatW(tmp_path, L"doorstop_real_");
+            lstrcatW(tmp_path, module_name);
+            lstrcatW(tmp_path, L".dll");
+
+            BOOL copied = CopyFileW(sys_full_path, tmp_path, FALSE);
+            LOG("CopyFileW(%s -> %s) = %d (err=%lu)", sys_full_path, tmp_path,
+                copied, copied ? 0UL : (unsigned long)GetLastError());
+
+            LOG("Looking for original DLL from %s", tmp_path);
+            handle = check_proxy_handle(LoadLibraryW(tmp_path), self);
+        }
     }
 
     ASSERT_F(handle != NULL, "Unable to load original %s.dll!", module_name);
