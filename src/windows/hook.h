@@ -8,45 +8,98 @@
 #ifndef HOOK_H
 #define HOOK_H
 
+#include "../util/logging.h"
 #include "../util/util.h"
 #include <windows.h>
 
-// PE format uses RVAs (Relative Virtual Addresses) to save addresses relative
-// to the base of the module More info:
-// https://en.wikibooks.org/wiki/X86_Disassembly/Windows_Executable_Files#Relative_Virtual_Addressing_(RVA)
-//
-// This helper macro converts the saved RVA to a fully valid pointer to the data
-// in the PE file
 #define RVA2PTR(t, base, rva) ((t)(((PCHAR)(base)) + (rva)))
 
-/**
- * @brief Hooks the given function through the Import Address Table.
- * This is a simplified version that doesn't does lookup directly in the
- * initialized IAT.
- * This is usable to hook system DLLs like kernel32.dll assuming the process
- * wasn't already hooked.
- *
- * @param dll Module to hook
- * @param target_dll Name of the target DLL to search in the IAT
- * @param target_function Address of the target function to hook
- * @param detour_function Address of the detour function
- * @return bool_t TRUE if successful, otherwise FALSE
- */
+static IMAGE_IMPORT_DESCRIPTOR *get_import_descriptors(void *dll) {
+    if (!dll)
+        return NULL;
+
+    IMAGE_DOS_HEADER *mz = (PIMAGE_DOS_HEADER)dll;
+    IMAGE_NT_HEADERS *nt = RVA2PTR(PIMAGE_NT_HEADERS, mz, mz->e_lfanew);
+    DWORD import_rva =
+        nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT]
+            .VirtualAddress;
+    if (!import_rva)
+        return NULL;
+
+    return RVA2PTR(IMAGE_IMPORT_DESCRIPTOR *, mz, import_rva);
+}
+
+static void dump_iat_dlls(void *dll) {
+    IMAGE_DOS_HEADER *mz = (PIMAGE_DOS_HEADER)dll;
+    IMAGE_IMPORT_DESCRIPTOR *imports = get_import_descriptors(dll);
+    if (!imports) {
+        LOG("No import directory found in module %p", dll);
+        return;
+    }
+
+    LOG("Dumping IAT DLLs for module %p:", dll);
+    for (int i = 0; i < 512 && imports[i].Name && imports[i].FirstThunk; i++) {
+        char *name = RVA2PTR(char *, mz, imports[i].Name);
+        LOG("  [%d] %S (OFT=0x%lx FT=0x%lx)", i, name,
+            (unsigned long)imports[i].OriginalFirstThunk,
+            (unsigned long)imports[i].FirstThunk);
+    }
+}
+
+static bool_t iat_hook_by_name(void *dll, char const *target_name,
+                               void *detour_function) {
+    IMAGE_DOS_HEADER *mz = (PIMAGE_DOS_HEADER)dll;
+    IMAGE_IMPORT_DESCRIPTOR *imports = get_import_descriptors(dll);
+    if (!imports)
+        return FALSE;
+
+    for (int i = 0; i < 512 && imports[i].Name && imports[i].FirstThunk; i++) {
+        if (!imports[i].OriginalFirstThunk)
+            continue;
+
+        char *dll_name = RVA2PTR(char *, mz, imports[i].Name);
+        IMAGE_THUNK_DATA *orig =
+            RVA2PTR(IMAGE_THUNK_DATA *, mz, imports[i].OriginalFirstThunk);
+        void **thunk = RVA2PTR(void **, mz, imports[i].FirstThunk);
+
+        for (; orig->u1.AddressOfData && *thunk; orig++, thunk++) {
+            if (IMAGE_SNAP_BY_ORDINAL(orig->u1.Ordinal))
+                continue;
+
+            IMAGE_IMPORT_BY_NAME *imp =
+                RVA2PTR(IMAGE_IMPORT_BY_NAME *, mz, orig->u1.AddressOfData);
+            if (lstrcmpA((const char *)imp->Name, target_name) != 0)
+                continue;
+
+            DWORD old_state;
+            if (!VirtualProtect(thunk, sizeof(void *), PAGE_READWRITE,
+                                &old_state))
+                return FALSE;
+
+            void *prev = *thunk;
+            *thunk = (void *)detour_function;
+            VirtualProtect(thunk, sizeof(void *), old_state, &old_state);
+
+            LOG("Hooked %S by name from %S in %p (%p -> %p)", target_name,
+                dll_name, dll, prev, detour_function);
+            return TRUE;
+        }
+    }
+
+    return FALSE;
+}
+
 static bool_t iat_hook(void *dll, char const *target_dll, void *target_function,
                        void *detour_function) {
     IMAGE_DOS_HEADER *mz = (PIMAGE_DOS_HEADER)dll;
+    IMAGE_IMPORT_DESCRIPTOR *imports = get_import_descriptors(dll);
+    if (!imports)
+        return FALSE;
 
-    IMAGE_NT_HEADERS *nt = RVA2PTR(PIMAGE_NT_HEADERS, mz, mz->e_lfanew);
-
-    IMAGE_IMPORT_DESCRIPTOR *imports =
-        RVA2PTR(IMAGE_IMPORT_DESCRIPTOR *, mz,
-                nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT]
-                    .VirtualAddress);
-
-    for (int i = 0; imports[i].Characteristics; i++) {
+    for (int i = 0; i < 512 && imports[i].Name && imports[i].FirstThunk; i++) {
         char *name = RVA2PTR(char *, mz, imports[i].Name);
 
-        if (lstrcmpiA(name, target_dll) != 0)
+        if (target_dll && lstrcmpiA(name, target_dll) != 0)
             continue;
 
         void **thunk = RVA2PTR(void **, mz, imports[i].FirstThunk);
@@ -66,6 +119,8 @@ static bool_t iat_hook(void *dll, char const *target_dll, void *target_function,
 
             VirtualProtect(thunk, sizeof(void *), old_state, &old_state);
 
+            LOG("Hooked by ptr from %S in %p (%p -> %p)", name, dll,
+                target_function, detour_function);
             return TRUE;
         }
     }
