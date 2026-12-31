@@ -55,7 +55,7 @@ for _, arch in ipairs(buildarches) do
             add_cxflags("-GS-", "-Ob2", "-MT", "-GL-", "-FS")
             add_shflags("-nodefaultlib",
                         "-entry:DllEntry",
-                        "-dynamicbase:no",
+                        "-dynamicbase",
                         {force=true})
         end
 
